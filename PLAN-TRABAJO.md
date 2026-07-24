@@ -1,8 +1,8 @@
 # Plan de trabajo — Integración Cuadra POS ↔ SAP Business One
 
 **Proyecto:** Cuadra POS + SAP B1 Service Layer  
-**Versión del plan:** 1.0  
-**Última actualización:** 2026-05-31  
+**Versión del plan:** 1.1  
+**Última actualización:** 2026-07-24  
 **Documentación técnica relacionada:** `SAP-INTEGRATION.md`, `SAP-WEBHOOK-EXAMPLES.md`
 
 ---
@@ -25,6 +25,7 @@ Nuestro objetivo es sincronizar las operaciones de venta y postventa entre **Cua
 |------|-------------|
 | Exportación ventas | Pedido (OV) → Factura (reserva o normal) → Pagos |
 | Importación postventa | Devoluciones (`/Returns`) y notas de crédito (`/CreditNotes`) |
+| Importación logística | Notas de entrega SAP (`/DeliveryNotes`) → `deliveries` (webhook `delivery-notes`) |
 | Maestros | Sucursales, almacenes, centros de costo, productos, UDM (import) |
 | Configuración | Panel admin: credenciales, activación del plugin, prueba de conexión |
 | Escenarios POS | Escenario 1 (factura en reserva) y Escenario 2 (OV → NE → factura) |
@@ -33,7 +34,7 @@ Nuestro objetivo es sincronizar las operaciones de venta y postventa entre **Cua
 ### Fuera de alcance (esta fase)
 
 - Módulo de compras Cuadra ↔ SAP.
-- Creación de notas de entrega desde el POS (gestionaremos las NE en SAP u otro sistema externo).
+- Creación de notas de entrega desde el POS (las NE viven en SAP; Cuadra las **importa**).
 - Contabilidad manual desde pantallas ERP (el POS generará asientos en servidor al facturar/cobrar).
 
 ---
@@ -46,8 +47,8 @@ Nuestro objetivo es sincronizar las operaciones de venta y postventa entre **Cua
 | Administrador | Configura integración SAP, ejecuta importaciones/webhooks |
 | Cuadra POS (frontend) | UI de caja; solo rutas `/api/pos` y catálogo |
 | business-api | Orquestación, validaciones, Kafka, Service Layer |
-| SAP B1 Service Layer | Documentos oficiales (Orders, Invoices, Returns, CreditNotes, IncomingPayments) |
-| Logística / almacén (externo) | Confirma notas de entrega para escenario retail |
+| SAP B1 Service Layer | Documentos oficiales (Orders, Invoices, DeliveryNotes, Returns, CreditNotes, IncomingPayments) |
+| Logística / almacén (SAP) | Emite DeliveryNotes; Cuadra las importa vía webhook `delivery-notes` |
 
 ---
 
@@ -70,7 +71,7 @@ flowchart TB
 
     subgraph F3["F3 — Retail escenario 2"]
         OV[Orden de venta]
-        NE[Nota de entrega externa]
+        NE[Nota de entrega SAP]
         FAC[Factura POS]
         OV --> NE --> FAC
     end
@@ -190,7 +191,7 @@ flowchart TB
 | RF-F5-02 | En escenario 2, debemos **prohibir** facturar/cobrar en POS sin confirmación previa de entrega externa. | Alta | Implementado (reglas) |
 | RF-F5-03 | Tras entrega confirmada, debemos permitir factura **sin reserva** y exportar a SAP como factura normal. | Alta | Implementado |
 | RF-F5-04 | No podemos modificar el escenario asignado a la OV **después** de creada la orden. | Alta | Implementado |
-| RF-F5-05 | Debemos integrar el sistema que confirma NE (consulta estado / API externa / import delivery desde SAP si aplica). | Alta | Pendiente (definir canal) |
+| RF-F5-05 | Debemos integrar el sistema que confirma NE: **import DeliveryNotes desde SAP** (`POST /api/sap/delivery-notes/{DocEntry}?action=update` → `deliveries`). | Alta | Implementado |
 | RF-F5-06 | Capacitaremos al cajero: solo cobra cuando logística marcó entrega lista. | Baja | Pendiente |
 
 **Criterios de aceptación F5**
@@ -198,6 +199,7 @@ flowchart TB
 1. Verificamos que un intento de cobro en escenario 2 sin entrega devuelve mensaje de regla claro al cajero.
 2. Confirmamos que el cobro tras entrega genera factura no reserva y sync SAP exitoso (misma cadena F1).
 3. Documentamos reglas en manual operativo de tienda.
+4. Al crear/actualizar una DeliveryNote en SAP, el webhook upserta `deliveries` y relaciona OV (`BaseType 17`) / factura o devolución (`BaseType 15`).
 
 ---
 
@@ -292,8 +294,8 @@ flowchart TB
 | Factura | `invoices` | Invoices | Cuadra → SAP |
 | Pago cliente | `payments` | IncomingPayments | Cuadra → SAP |
 | Devolución | `return_requests` | Returns | SAP → Cuadra |
-| Nota de crédito | `credit_notes` | CreditNotes | SAP → Cuadra |
-| Nota de entrega | `deliveries` (ERP; no POS) | Delivery Notes | Externo / import futuro |
+| Nota de crédito | `credit_notes` | CreditNotes | SAP → Cuadra (también Cuadra → SAP al procesar devolución) |
+| Nota de entrega | `deliveries` / `delivery_lines` | DeliveryNotes (OT 15) | SAP → Cuadra (webhook `delivery-notes`) |
 | Cliente | `thirds` | BusinessPartners | Bidireccional (código) |
 | Producto | `products` | Items | SAP → Cuadra (maestro) |
 
@@ -317,7 +319,7 @@ flowchart TB
 | Sin VPN a SAP | Bloquea F1 y F2 | Infra + test-connection desde host API |
 | Kafka caído | Export/import async no corre | Monitoreo + `?sync=true` solo QA |
 | Clientes sin CardCode | Cobro bloqueado | Carga masiva / import BusinessPartners |
-| NE externa no integrada | Escenario 2 no operable en producción | Definir canal F5-05 antes de go-live retail |
+| NE externa no integrada | Escenario 2 no operable en producción | Webhook DeliveryNotes (`delivery-notes` → `deliveries`); migración `20260724120000` |
 | Desfase NC en SAP vs Cuadra | Saldo incorrecto en caja | Import programado F2-10 |
 
 ---
@@ -330,5 +332,7 @@ flowchart TB
 | Ejemplos curl webhooks | `SAP-WEBHOOK-EXAMPLES.md` |
 | Código export POS | `bussiness-api/src/services/sap/posSapExport.service.ts` |
 | Código export SAP | `bussiness-api/src/services/sap/sapSyncHandlers.ts` |
-| Código import | `bussiness-api/src/services/sap/sapImportService.ts` |
+| Código import | `bussiness-api/src/services/sap/sapImportService.ts` (`importDeliveries`) |
+| Registry entidades | `bussiness-api/src/sap/plugin/sapEntityRegistry.ts` (`delivery-notes`) |
+| Migración DN | `bussiness-api/migrations/20260724120000-create-delivery-notes-sap.js` |
 | Reglas escenarios POS | `bussiness-api/src/config/pos-rules.config.ts` |

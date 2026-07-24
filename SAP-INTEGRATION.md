@@ -10,8 +10,9 @@ Referencia oficial SAP: [Service Layer API Reference](https://help.sap.com/doc/0
 
 | Capacidad | Dirección | Mecanismo |
 |-----------|-----------|-----------|
-| Importación maestros y documentos | SAP → CuadraERP | Webhooks + Kafka + `SapImportService` |
-| Exportación ventas | CuadraERP → SAP | Kafka + `sapSyncHandlers` |
+| Importación maestros y documentos | SAP → CuadraERP | Webhooks + cola async + `SapImportService` |
+| Notas de entrega (DeliveryNotes) | SAP → CuadraERP | Webhook `delivery-notes` → tabla `deliveries` (upsert `sap_doc_entry`) |
+| Exportación ventas | CuadraERP → SAP | Cola async + `sapSyncHandlers` |
 | Configuración y toggle | Panel admin | Tabla `sap_integration_settings` + `/api/config/sap` |
 | Prueba de conexión | Panel admin | `POST /api/config/sap/test-connection` → `/Login` |
 
@@ -117,7 +118,8 @@ src/
 
 migrations/
 ├── 20260208130000-add-sap-sync-fields.js
-└── 20260525140000-create-sap-integration-settings.js
+├── 20260525140000-create-sap-integration-settings.js
+└── 20260724120000-create-delivery-notes-sap.js   # sap_* en deliveries + invoices.delivery_id
 
 scripts/
 ├── start.sh          # Dev: Kafka + migrate + npm run dev
@@ -152,9 +154,40 @@ Migración: `migrations/20260208130000-add-sap-sync-fields.js`
 
 ### 4.3 Campos `sap_*` en documentos
 
-Tablas: `sales_orders`, `invoices`, `payments` (+ migración import para `credit_notes`, `return_requests`).
+Tablas: `sales_orders`, `invoices`, `payments`, `credit_notes`, `return_requests`, **`deliveries`**.
 
 - `sap_doc_entry`, `sap_doc_number`, `sap_doc_data` (JSONB)
+- Upsert de import por webhook/masivo: clave `sap_doc_entry`
+
+### 4.4 `deliveries` (DeliveryNotes SAP)
+
+Notas de entrega **SAP** (ObjectType **15**, recurso `/DeliveryNotes`) se importan a la **misma** tabla de entregas Cuadra: `deliveries` / `delivery_lines`.
+
+> **No** existe tabla `delivery_notes`. Un diseño previo con esa tabla se eliminó en la migración `20260724120000-create-delivery-notes-sap.js`.
+
+| Campo / tabla | Uso |
+|---------------|-----|
+| `deliveries` | Cabecera (upsert por `sap_doc_entry`) |
+| `delivery_lines` | Líneas (`qty_delivered`); al reimportar se reemplazan todas |
+| `deliveries.sales_order_id` | 1ª línea DN con `BaseType = 17` + `BaseEntry` → OV |
+| `invoices.delivery_id` | Factura con línea `BaseType = 15` + `BaseEntry` = DocEntry DN |
+| `return_requests.delivery_id` | Devolución con línea `BaseType = 15` + `BaseEntry` = DocEntry DN |
+
+**Status importado** (`mapDeliveryStatus`):
+
+| SAP | `deliveries.status` |
+|-----|---------------------|
+| Cancelado (`Cancelled` / `bost_Cancelled`) | `cancelled` |
+| Cerrado (`bost_Close`) | `delivered` |
+| Resto (abierto) | `shipped` |
+
+No usa el flujo de picking Cuadra (`draft` → `picking` → `picked`). El import SAP **no** crea `delivery_picking_lines`.
+
+**Migración** `20260724120000-create-delivery-notes-sap.js` (idempotente):
+
+1. Limpia diseño viejo si existía: `delivery_notes`, `delivery_note_lines`, `invoices.delivery_note_id`, `return_requests.delivery_note_id`.
+2. Añade `deliveries.sap_doc_entry` / `sap_doc_number` / `sap_doc_data` + índice.
+3. Añade `invoices.delivery_id` → FK `deliveries.id` (`return_requests.delivery_id` ya existía).
 
 ---
 
@@ -290,10 +323,43 @@ Requieren **`is_enabled = true`** (middleware `requireSapPluginEnabled` → 503 
 | `products` | Items | `ItemCode` | Sí |
 | `orders` | Orders | `DocEntry` | Sí → `sales_orders` |
 | `invoices` | Invoices | `DocEntry` | Sí → `invoices` |
+| `delivery-notes` | `/DeliveryNotes` | `DocEntry` | Sí → `deliveries` |
 | `returns` | Returns | `DocEntry` | Sí → `return_requests` |
 | `credit-notes` | CreditNotes | `DocEntry` | Sí → `credit_notes` |
 | `payments` | IncomingPayments | `DocEntry` | Solo `fetch` |
 | `business-partners` | BusinessPartners | `CardCode` | Solo `fetch` |
+
+**Alias import masivo / CLI:** slug URL `delivery-notes` ↔ entidad `deliveries` (también `delivery_notes`, `deliverynotes`, `notas_entrega`).
+
+### 7.3.1 Notas de entrega (DeliveryNotes) — SAP → Cuadra
+
+- **Recurso SAP:** `/DeliveryNotes` (ObjectType **15**).
+- **Persistencia:** `deliveries` + `delivery_lines`; upsert por `sap_doc_entry`.
+- **API negocio Cuadra:** mismas entregas en `/api/delivery` (picking local y DN SAP comparten tabla).
+- **Dirección:** solo SAP → Cuadra (no hay export de `deliveries` a SAP en el registry).
+- **Requisitos webhook:** plugin activo + recepción habilitada (`webhook_receive_enabled`) + permiso `sap.webhook`.
+
+| Relación | Cómo se resuelve |
+|----------|------------------|
+| DN → OV | Línea DN con `BaseType = 17` → `deliveries.sales_order_id` |
+| Factura → DN | Línea factura `BaseType = 15` + `BaseEntry` = DocEntry DN → `invoices.delivery_id` |
+| Devolución → DN | Línea return `BaseType = 15` + `BaseEntry` = DocEntry DN → `return_requests.delivery_id` |
+
+**Desde SAP / B1i** (crear o modificar DeliveryNote):
+
+```http
+POST /api/sap/delivery-notes/{DocEntry}?action=update
+POST /api/sap/delivery-notes/15?action=update&sync=true
+```
+
+| Acción | Endpoint |
+|--------|----------|
+| Buscar por fecha | `GET /api/sap/delivery-notes/search?$filter=DocDate ge '2026-01-01'` |
+| Buscar por DocEntry | `GET /api/sap/delivery-notes/15?action=search&sync=true` |
+| Importar / actualizar | `POST /api/sap/delivery-notes/15?action=update` |
+| Import masivo | `POST /api/sap/sync/import/run` body `{"entities":["deliveries"]}` |
+
+Orden recomendado: importar OV / factura / devolución relacionadas antes (o re-importar la DN) para que se armen los vínculos.
 
 **Respuesta webhook (202):**
 
@@ -389,9 +455,11 @@ npm run sap:import
 npm run sap:import -- --entities=products,invoices
 ```
 
-Entidades: `branches`, `warehouses`, `cost_centers`, `products`, `uoms`, `orders`, `invoices`, `returns`, `credit_notes`.
+Entidades: `branches`, `warehouses`, `cost_centers`, `products`, `uoms`, `orders`, `invoices`, `deliveries` (DeliveryNotes), `returns`, `credit_notes`.
 
 Clientes: resolución por `thirds.code` = `CardCode`; opción `SAP_IMPORT_AUTO_CUSTOMERS` para crear desde `BusinessPartners`.
+
+**DeliveryNotes:** implementación en `SapImportService.importDeliveries` + `linkDeliveryFromSapDocument`; status en `mapDeliveryStatus` (`sap/import/sapImportMapper.ts`).
 
 ---
 
@@ -453,9 +521,10 @@ PostgreSQL y SAP deben ser alcanzables **desde el contenedor** de la API (no usa
 | `SAP_PLUGIN_DISABLED` (503) | Plugin off en panel | `PUT` `is_enabled: true` |
 | `ENETUNREACH host:50000` | Sin ruta/VPN a SAP | Probar `curl` desde el **mismo host** que la API |
 | `401` en test-connection | Credenciales / CompanyDB | Revisar user, password, company |
-| Webhook 202 pero no importa | Consumer off o plugin off | Logs API, `SAP_KAFKA_ENABLED`, `is_enabled` |
+| Webhook 202 pero no importa | Consumer off o plugin off | Logs API, cola async, `is_enabled`, recepción webhook |
+| DN no aparece / no relaciona | Migración pendiente o docs base sin importar | Correr `20260724120000-create-delivery-notes-sap.js`; importar OV/factura/return antes o re-importar DN |
 | Consumer no procesa | Plugin desactivado | Normal: mensajes se ignoran hasta activar |
 
 ---
 
-*Última actualización: integración en business-api con Kafka nativo, panel admin, test de conexión y webhooks asíncronos.*
+*Última actualización: 2026-07-24 — webhook DeliveryNotes (`delivery-notes` → `deliveries`), migración `20260724120000-create-delivery-notes-sap.js`, relaciones BaseType 15/17.*

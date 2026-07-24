@@ -5,9 +5,11 @@ Guía práctica para **`GET/POST /api/sap/:entity/:id`** y **`GET /api/sap/:enti
 Requisitos:
 
 - Plugin SAP activo (`PUT /api/config/sap` con `is_enabled: true`).
+- Recepción de webhooks habilitada (`webhook_receive_enabled`).
 - JWT: `Authorization: Bearer <token>`.
 - Permiso `sap.webhook`.
-- Kafka en ejecución (salvo que use `?sync=true`).
+- Cola async en ejecución (salvo que use `?sync=true`).
+- Para DeliveryNotes: migración `20260724120000-create-delivery-notes-sap.js` aplicada.
 
 Variables de ejemplo:
 
@@ -85,7 +87,52 @@ curl -s "$API_URL/api/sap/invoices/100?action=search&sync=true" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
-### 1.4 Búsqueda asíncrona (Kafka, 202)
+### 1.4 Buscar notas de entrega (DeliveryNotes)
+
+Por fecha, cliente o `DocEntry`:
+
+```bash
+curl -s -G "$API_URL/api/sap/delivery-notes/search" \
+  -H "Authorization: Bearer $TOKEN" \
+  --data-urlencode "\$filter=DocDate ge '2026-01-01'" \
+  --data-urlencode "\$top=10" \
+  --data-urlencode "sync=true"
+```
+
+Por cliente (`CardCode`):
+
+```bash
+curl -s -G "$API_URL/api/sap/delivery-notes/search" \
+  -H "Authorization: Bearer $TOKEN" \
+  --data-urlencode "\$filter=CardCode eq 'C20000'" \
+  --data-urlencode "\$top=20" \
+  --data-urlencode "sync=true"
+```
+
+Por `DocEntry`:
+
+```bash
+curl -s "$API_URL/api/sap/delivery-notes/15?action=search&sync=true" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+Respuesta **200** (sync):
+
+```json
+{
+  "mode": "sync",
+  "action": "search",
+  "slug": "delivery-notes",
+  "resource": "/DeliveryNotes",
+  "count": 1,
+  "value": [{ "DocEntry": 15, "DocNum": 22, "CardCode": "C20000" }],
+  "odata": { "$filter": "DocEntry eq 15", "$top": 20 }
+}
+```
+
+> Recurso SAP: `/DeliveryNotes` (ObjectType 15). Se importa a `deliveries` / `delivery_lines` con `action=update`. Upsert por `sap_doc_entry`.
+
+### 1.5 Búsqueda asíncrona (202)
 
 ```bash
 curl -s -G "$API_URL/api/sap/products/search" \
@@ -183,7 +230,42 @@ curl -s -X POST "$API_URL/api/sap/orders/50?action=update&sync=true" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
-### 3.3 Actualización en segundo plano (Kafka)
+### 3.3 Actualizar devolución, nota de crédito y nota de entrega
+
+```bash
+curl -s -X POST "$API_URL/api/sap/returns/10?action=update&sync=true" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+```bash
+curl -s -X POST "$API_URL/api/sap/credit-notes/5?action=update&sync=true" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+```bash
+# Crear/modificar DeliveryNote en SAP → notificar a Cuadra (DocEntry = 15)
+curl -s -X POST "$API_URL/api/sap/delivery-notes/15?action=update&sync=true" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+Al importar una nota de entrega se relacionan:
+
+- **OV** si `DocumentLines.BaseType = 17` → `deliveries.sales_order_id`
+- **Factura** si alguna factura local tiene línea `BaseType = 15` + `BaseEntry` = DocEntry → `invoices.delivery_id`
+- **Devolución** si alguna devolución local tiene línea `BaseType = 15` + `BaseEntry` = DocEntry → `return_requests.delivery_id`
+
+Import masivo solo DN:
+
+```bash
+curl -s -X POST "$API_URL/api/sap/sync/import/run" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"entities":["deliveries"]}'
+```
+
+Permiso: `sap.import`. Entidad API/CLI: `deliveries` (slug webhook: `delivery-notes`).
+
+### 3.4 Actualización en segundo plano (async)
 
 ```bash
 curl -s -X POST "$API_URL/api/sap/invoices/100?action=update" \
@@ -204,7 +286,7 @@ Respuesta **202**:
 }
 ```
 
-### 3.4 Import por defecto (GET sin action)
+### 3.5 Import por defecto (GET sin action)
 
 En entidades con import habilitado, un `GET` dispara import:
 
@@ -225,6 +307,7 @@ curl -s "$API_URL/api/sap/warehouses/01?sync=true" \
 | `cost-centers` | `CC01` | Sí | Sí |
 | `orders` | `50` | Sí | Sí |
 | `invoices` | `100` | Sí | Sí |
+| `delivery-notes` | `15` | Sí → `deliveries` | Sí |
 | `returns` | `10` | Sí | Sí |
 | `credit-notes` | `5` | Sí | Sí |
 | `payments` | `20` | No (solo fetch/search) | Sí |
@@ -279,17 +362,25 @@ sequenceDiagram
     participant SAP as SAP B1
     participant WH as Webhook caller
     participant API as business-api
-    participant K as Kafka
+    participant Q as Cola async
     participant DB as PostgreSQL
 
-    WH->>API: POST /sap/invoices/100?action=update
-    API->>K: webhook import
+    WH->>API: POST /sap/delivery-notes/15?action=update
+    API->>Q: webhook import
     API-->>WH: 202 Accepted
-    K->>API: consumer
-    API->>SAP: GET /Invoices(100)
-    API->>DB: upsert invoice
+    Q->>API: worker
+    API->>SAP: GET /DeliveryNotes(15)
+    API->>DB: upsert deliveries + delivery_lines
 ```
 
-Para pruebas manuales use **`sync=true`**; en producción omita `sync` y confíe en el consumidor Kafka.
+Desde SAP/B1i (o el caller que ya use para invoices/returns), apuntar el evento create/update de **DeliveryNotes** a:
+
+```http
+POST /api/sap/delivery-notes/{DocEntry}?action=update
+```
+
+Para pruebas manuales use **`sync=true`**; en producción omita `sync` y confíe en el worker async.
+
+Ver también: [`SAP-INTEGRATION.md`](./SAP-INTEGRATION.md) (§4.4 y §7.3.1 — DeliveryNotes).
 
 Ver también: [`SAP-INTEGRATION.md`](./SAP-INTEGRATION.md).
